@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>ToN Terror Overlay</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!--
+  URLパラメータ（例: /stream?scale=1.2&lines=4&achv=0&side=right）
+    scale    : 全体の拡大率（既定 1）
+    lines    : テラー1体あたりの特性の行数（既定 stream=3 / vr=4）
+    achv     : 実績を表示するか 1/0（既定 stream=0 / vr=1）
+    hideidle : ラウンド外は非表示にするか 1/0（既定 stream=1 / vr=0）
+    side     : 配置 left/right（stream のみ。既定 left）
+  見た目はOBSのブラウザソースの「カスタムCSS」でも上書きできます。
+-->
+<style>
+  :root {
+    --scale: 1;
+    --accent: #FF4D4D;
+    --text: #F2F2F2;
+    --sub: #B8B8B8;
+    --card: rgba(14, 14, 16, 0.80);
+    --font: "BIZ UDPGothic", "BIZ UDゴシック", "Yu Gothic UI", "Meiryo", "Noto Sans CJK JP", sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { background: transparent; color: var(--text); font-family: var(--font); overflow: hidden; }
+  body { font-size: calc(18px * var(--scale)); line-height: 1.4; }
+
+  #root { display: flex; flex-direction: column; gap: calc(8px * var(--scale)); padding: calc(16px * var(--scale));
+          transition: opacity .35s ease; }
+  #root.hidden { opacity: 0; }
+  body.side-right #root { align-items: flex-end; }
+
+  .header { font-size: .8em; color: var(--sub); text-shadow: 0 1px 3px #000; }
+  .header b { color: var(--text); font-weight: 700; }
+  .message { font-size: 1.1em; font-weight: 700; color: var(--accent); text-shadow: 0 1px 3px #000; }
+
+  .cards { display: flex; flex-direction: column; gap: calc(8px * var(--scale)); }
+  .card { background: var(--card); border-left: calc(5px * var(--scale)) solid var(--accent);
+          border-radius: calc(6px * var(--scale)); padding: calc(10px * var(--scale)) calc(14px * var(--scale));
+          max-width: calc(520px * var(--scale)); animation: pop .3s ease-out; }
+  .name { font-size: 1.45em; font-weight: 800; color: var(--accent); letter-spacing: .02em; }
+  .row { display: flex; gap: .6em; font-size: .95em; }
+  .row .k { color: var(--sub); flex: 0 0 auto; }
+  .row .v { color: var(--text); }
+  .achv { margin-top: .35em; font-size: .8em; color: var(--sub); }
+  .achv::before { content: "実績: "; color: var(--accent); }
+  .note { font-size: .85em; color: var(--sub); }
+  .loading { font-size: .9em; color: var(--sub); }
+
+  @keyframes pop { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
+  /* ---- VR用：不透明・高コントラスト・画面いっぱい ---- */
+  body.layout-vr { background: #121212; }
+  body.layout-vr #root { padding: calc(14px * var(--scale)); }
+  body.layout-vr .card { background: #1C1C1E; max-width: none; }
+  body.layout-vr .header, body.layout-vr .message { text-shadow: none; }
+  .conn { display: none; font-size: .75em; color: #FFCC00; }
+  body.layout-vr .conn.show { display: block; }
+</style>
+</head>
+<body>
+<div id="root" class="hidden">
+  <div class="conn" id="conn"></div>
+  <div class="header" id="header"></div>
+  <div class="message" id="message"></div>
+  <div class="cards" id="cards"></div>
+</div>
+<script>
+(() => {
+  const isVR = location.pathname.startsWith("/vr");
+  const q = new URLSearchParams(location.search);
+  const num = (k, d) => { const v = parseFloat(q.get(k)); return Number.isFinite(v) ? v : d; };
+  const flag = (k, d) => q.has(k) ? q.get(k) !== "0" : d;
+  const opt = {
+    scale: num("scale", 1),
+    lines: Math.max(0, Math.round(num("lines", isVR ? 4 : 3))),
+    achv: flag("achv", isVR),
+    hideIdle: flag("hideidle", !isVR),
+  };
+  document.body.classList.add(isVR ? "layout-vr" : "layout-stream");
+  if (q.get("side") === "right") document.body.classList.add("side-right");
+  document.documentElement.style.setProperty("--scale", opt.scale);
+
+  const $ = (id) => document.getElementById(id);
+  // Wiki由来の文字列は必ず textContent で入れる（HTMLとして解釈させない）
+  const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls;
+                                   if (text != null) e.textContent = text; return e; };
+
+  function summarize(info, keys, max) {
+    const rank = (r) => { const i = keys.findIndex((k) => r[0].startsWith(k)); return i < 0 ? keys.length : i; };
+    return info.map((r, i) => [r, rank(r), i]).sort((a, b) => a[1] - b[1] || a[2] - b[2])
+               .slice(0, max).map((x) => x[0]);
+  }
+
+  let lastCardsKey = null;
+  function render(s) {
+    const active = s.phase === "loading" || s.phase === "active" || !!s.message;
+    $("root").classList.toggle("hidden", opt.hideIdle && !active);
+
+    $("conn").textContent = s.connected ? "" : s.status;
+    $("conn").classList.toggle("show", !s.connected);
+
+    const header = $("header");
+    header.replaceChildren(el("span", null, "MAP "), el("b", null, s.map), el("span", null, "　MODE "),
+                           el("b", null, s.mode));
+    $("message").textContent = s.message || "";
+
+    // 内容が変わったときだけ作り直す（アニメーションが毎回走らないように）
+    const key = JSON.stringify([s.phase, s.terrors]);
+    if (key === lastCardsKey) return;
+    lastCardsKey = key;
+
+    const cards = $("cards");
+    cards.replaceChildren();
+    if (s.phase === "ended" && opt.hideIdle) return;
+    // 複数テラー（Bloodbath等）のときは1体あたりの行数を減らして画面に収める
+    const lines = s.terrors.length > 1 ? Math.min(opt.lines, 2) : opt.lines;
+    for (const t of s.terrors) {
+      const card = el("div", "card");
+      card.append(el("div", "name", t.name));
+      if (s.phase === "loading") {
+        card.append(el("div", "loading", "取得中…"));
+      } else {
+        if (t.info_error) card.append(el("div", "note", t.info_error));
+        for (const [k, v] of summarize(t.info, s.summary_keys || [], lines)) {
+          const row = el("div", "row");
+          row.append(el("span", "k", k), el("span", "v", v));
+          card.append(row);
+        }
+        if (opt.achv && t.achievements.length) {
+          card.append(el("div", "achv", t.achievements.slice(0, 2).join(" / ")));
+        }
+      }
+      cards.append(card);
+    }
+  }
+
+  function connect() {
+    const es = new EventSource("/events");
+    es.onmessage = (ev) => { try { render(JSON.parse(ev.data)); } catch (e) { console.error(e); } };
+    es.onerror = () => {
+      // アプリが閉じられた等。EventSource は自動で再接続を試みる
+      $("conn").textContent = "アプリに接続できません（ToN Terror 情報表示 を起動してください）";
+      $("conn").classList.add("show");
+    };
+  }
+  connect();
+})();
+</script>
+</body>
+</html>
